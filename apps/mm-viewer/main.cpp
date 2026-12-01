@@ -39,7 +39,6 @@
 #include <mrpt/system/os.h>  // loadPluginModules()
 #include <mrpt/system/string_utils.h>  // unitsFormat()
 #include <mrpt/topography/conversions.h>
-#include <mrpt/version.h>
 #include <mrpt/viz/CArrow.h>
 #include <mrpt/viz/CGridPlaneXY.h>
 #include <mrpt/viz/CPointCloudColoured.h>
@@ -59,17 +58,17 @@
 
 #include "../libcfgpath/cfgpath.h"
 #include "CameraTravelling.h"
+#include "DensityView.h"
 
 namespace
 {
 constexpr const char* APP_NAME = "mm-viewer";
 
 // Small axis-corner gizmo viewports ("Map frame" / "ENU frame"), kept for parity with the old
-// nanogui app. NOTE: with MRPT 2.x, `mrpt::imgui::CImGuiSceneView::render()` only renders the
-// scene's "main" viewport, so these two extra viewports are created and kept up to date but are
-// not currently visible on screen. MRPT 3.x is expected to support rendering arbitrary named
-// viewports through the same mechanism, so this code is intentionally NOT removed -- it should
-// start working again, unmodified, once this project moves to MRPT 3.x.
+// nanogui app. NOTE: `mrpt::imgui::CImGuiSceneView::render()` only renders the scene's "main"
+// viewport, so these two extra viewports are created and kept up to date but are not currently
+// visible on screen. This code is intentionally NOT removed: it should start working, unmodified,
+// once CImGuiSceneView renders named viewports.
 constexpr const char* FIRST_MINI_VIEW_NAME  = "small-view-1";
 constexpr const char* SECOND_MINI_VIEW_NAME = "small-view-2";
 
@@ -227,6 +226,9 @@ struct AppState
 
     mp2p_icp_viz::SimpleFileDialog openDialog;
     mp2p_icp_viz::SimpleFileDialog exportDialog;
+
+    mm_viewer::DensityView densityView;
+    unsigned int           sceneDockId = 0;  // dock node of the 3D view
 
     // Async map loading (see loadMapFileWorker()/pollMapLoad()): keeps the file I/O off the
     // main/GL thread so the window manager doesn't consider the app "not responding" while a
@@ -452,7 +454,6 @@ try
             {
                 fields.insert(std::string(f));
             }
-#if MRPT_VERSION >= 0x020f03  // 2.15.3
             for (const auto& f : pts->getPointFieldNames_double())
             {
                 fields.insert(std::string(f));
@@ -461,7 +462,6 @@ try
             {
                 fields.insert(std::string(f));
             }
-#endif
         }
 
         if (fields.count("color_r") && fields.count("color_g") && fields.count("color_b"))
@@ -792,7 +792,7 @@ void renderSceneOverlay()
 }
 
 /** Creates the "Map frame"/"ENU frame" axis-corner gizmo viewports once. See the comment next to
- * FIRST_MINI_VIEW_NAME/SECOND_MINI_VIEW_NAME above: not currently rendered under MRPT 2.x. */
+ * FIRST_MINI_VIEW_NAME/SECOND_MINI_VIEW_NAME above: not currently rendered. */
 void ensureMiniCornerViewports()
 {
     if (!app.scene->getViewport(FIRST_MINI_VIEW_NAME))
@@ -850,7 +850,7 @@ void ensureMiniCornerViewports()
 
 /** Keeps the mini-corner viewport cameras/labels in sync with the main camera each frame.
  * See the comment next to FIRST_MINI_VIEW_NAME/SECOND_MINI_VIEW_NAME above: not currently
- * rendered under MRPT 2.x. */
+ * rendered. */
 void updateMiniCornerView()
 {
     auto gl_view1 = app.scene->getViewport(FIRST_MINI_VIEW_NAME);
@@ -1748,6 +1748,14 @@ void renderViewPanel()
         app.doFitView = true;
     }
 
+    if (ImGui::Button(ICON_MS_BLUR_ON " Density projection"))
+    {
+        app.densityView.show();
+    }
+    ImGui::SetItemTooltip(
+        "Open a 2D image of the point density of the visible layers,\n"
+        "projected onto a horizontal or vertical plane");
+
     ImGui::TextUnformatted("Set view along axis:");
     auto viewButton = [&](const char* caption, float az, float el)
     {
@@ -2177,8 +2185,38 @@ void renderFileDialogs()
 void renderSceneWindow()
 {
     ImGui::Begin(WIN_3D_VIEW);
+    app.sceneDockId = ImGui::GetWindowDockID();
     app.sceneView.render();
     ImGui::End();
+}
+
+/** "Density" window, with the point density projection of the visible point layers. */
+void renderDensityWindow()
+{
+    mm_viewer::DensityViewInput in;
+    if (app.densityView.visible)
+    {
+        in.map           = &app.theMap;
+        in.mapGeneration = app.mapGeneration;
+        for (const auto& lyName : app.layerNames)
+        {
+            const auto itV = app.layerVisible.find(lyName);
+            if (itV == app.layerVisible.end() || itV->second)
+            {
+                in.layers.push_back(lyName);
+            }
+        }
+        in.cameraAzimuthDeg = app.sceneView.cameraController.getAzimuthDegrees();
+        if (app.applyGeoRef && app.theMap.georeferencing.has_value())
+        {
+            // The 3D view is then in the ENU frame, while the projection is in the map frame:
+            in.cameraAzimuthDeg -= static_cast<float>(
+                mrpt::RAD2DEG(app.theMap.georeferencing->T_enu_to_map.mean.yaw()));
+        }
+        in.busy   = app.isLoadingMap || app.isBuildingViz;
+        in.dockId = app.sceneDockId;
+    }
+    app.densityView.render(in);
 }
 
 void renderFrame()
@@ -2198,6 +2236,7 @@ void renderFrame()
     renderTravellingPanel();
     renderFileDialogs();
     renderSceneWindow();
+    renderDensityWindow();
 }
 
 int mainShowGui()
@@ -2348,6 +2387,8 @@ int mainShowGui()
     cam.setElevationDegrees(appCfg.read_float("", "cam_el", cam.getElevationDegrees()));
     cam.setZoomDistance(appCfg.read_float("", "cam_d", cam.getZoomDistance()));
 
+    app.densityView.loadSettings(appCfg);
+
     app.shell.run(&renderFrame);
 
     app.frameRenderer.reset();  // while its OpenGL context still exists
@@ -2379,6 +2420,8 @@ int mainShowGui()
     appCfg.write("", "cam_az", cam.getAzimuthDegrees());
     appCfg.write("", "cam_el", cam.getElevationDegrees());
     appCfg.write("", "cam_d", cam.getZoomDistance());
+
+    app.densityView.saveSettings(appCfg);
 
     app.shell.shutdown();
     return 0;
