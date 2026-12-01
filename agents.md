@@ -60,7 +60,7 @@ in `apps/imgui_app_common/`; 3D views use `mrpt::imgui::CImGuiSceneView`.
 vendor's `scripts/regenerate_icon_font.py`), others render as missing glyphs.
 
 **Do not delete as dead code:** the axis-corner mini-viewports in mm-viewer are kept in
-sync but invisible, because MRPT 2.x only renders the `"main"` viewport.
+sync but invisible, because `CImGuiSceneView` only renders the `"main"` viewport.
 
 ## ICP pipeline
 
@@ -96,6 +96,35 @@ Filters are chained and applied in-place to `metric_map_t`, configured via YAML
   `insertPointFrom()`, or field vectors fall out of sync with x/y/z.
 - Load YAML files with `mp2p_icp::load_yaml_file()` (`yaml_variables.h`), never
   `yaml::FromFile()`, so `${VAR|default}` variables get expanded.
+- Large-plane segmentation of clouds and maps is `segment_planes()` (`plane_segmentation.h`),
+  wrapped by `FilterPlaneSegmentation`. Its output must not depend on the thread count: parallel
+  loops write only their own slots, and sorts use total orders. Guarded by
+  `test-mp2p_plane_segmentation`.
+
+## Keyframe metadata (`mp2p_icp_map`, `keyframe_metadata.h`)
+
+Each simple-map keyframe may hold one `CObservationComment` with sensorLabel `metadata`, a YAML
+map of per-keyframe facts ("MOLA keyframe metadata", docs page `simplemap-keyframe-metadata`).
+Read and write it only through `get_keyframe_metadata()` / `set_keyframe_metadata()`: each
+top-level key belongs to its producer, and every tool that rewrites a keyframe keeps the keys it
+does not know. The setter keeps the text of the other entries in block-style maps with plain or
+simply quoted top-level keys (what every producer writes) and writes anything else again whole; strings that are quoted YAML scalars stand
+for their contents. Before MRPT 3.7 the printer writes strings as they are (the setter quotes
+them when needed); from 3.7 on it quotes them itself (the setter unquotes pre-quoted ones, which
+it detects at run time). The result is parsed once and must read back as asked. It changes the CSensoryFrame it gets (the
+comment object itself is replaced, never changed). No map-level data in it: cutting a map must
+not break anything.
+
+## Simple-map partitions and leveling by place (`mp2p_icp_filters`)
+
+`keyframe_overlap.h` (oriented-voxel signatures, an incremental keyframe similarity graph),
+`graph_partition.h` (sparse normalized cuts: Lanczos Fiedler vector plus a sweep cut, Eigen only),
+`simplemap_partition.h` (submaps of keyframes that see the same place, stored as the `place` entry
+of each keyframe's metadata, the smooth up field) and `level_by_place.h` (positions solved on a graph, not integrated in time). Used by
+`sm-cli partition` and `sm-cli level-walls --by-submap`, and by live partitions of growing maps
+(signature updates with `keep_signatures`, warm-started cuts, an optional clear-cut test that flags
+parts as unclear instead of cutting paths in the open). Outputs must not depend on the thread
+count: parallel loops write only their own slots, and ties break by index.
 
 ## Python bindings (`mp2p_icp_core/python/`)
 
@@ -148,6 +177,8 @@ MRPT 2.x is obsolete: do not add code paths, workarounds or features for it. The
 CI jobs use the older MRPT 3.x of the ROS main repos, so APIs from newer releases must be
 guarded (feature macros such as `MRPT_HAS_METRIC_MAP_POINTS_VIEW`, or `MRPT_VERSION`).
 
+- **Compatibility gates:** when code is gated by a header check, feature macro or version test (`__has_include`, `*_HAS_*`, `MRPT_VERSION >= ...`) only so it builds against dependency versions already released in the active ROS 2 distros, add it to "Compatibility gates" below (gate, dependency, first version with it, date). About once a month, check whether every active (non-EOL) ROS 2 distro ships that version (`ros/rosdistro` `<distro>/distribution.yaml`, then the binary sync); once all do, delete the fallback code and the entry.
+
 ## Coding conventions
 
 - Public headers in `<module>/include/mp2p_icp/`, implementations in `<module>/src/`
@@ -170,6 +201,28 @@ guarded (feature macros such as `MRPT_HAS_METRIC_MAP_POINTS_VIEW`, or `MRPT_VERS
   also needs its `.. include::` stub in the MOLAorg/mola repo (`docs/source/`, plus its
   listings in `map-tools.rst` / `why-mola.rst`), or the docs CI fails
 
+- **ABI and versions**: shared libraries get the SOVERSION `MAJOR.MINOR` of `package.xml`, so a
+  patch release must keep the ABI. Changing the layout of a public type (data members added,
+  removed or reordered, virtual functions) or an exported signature needs a minor bump
+  (`catkin_prepare_release --bump minor`): otherwise packages built against the previous patch
+  release load the new library and silently corrupt memory (e.g. a struct grown by the library
+  overruns the caller's stack copy).
+
 ## MRPT3 to-do
 
 Once ported to MRPT 3, drop the glut/freeglut3-dev dependency and delete this section.
+
+## Compatibility gates
+
+Last checked 2026-11-30, against the binary sync of humble, jazzy, kilted (active until its EOL is
+announced) and lyrical, and rosdistro for rolling (no synced binaries for its platform yet).
+MRPT is the `mrpt3` release: MRPT 3 is required, so tests against MRPT 2.x versions are dead code.
+
+| Gate | Used in | Provided by | First version | Added | In all active distros |
+|---|---|---|---|---|---|
+| `MRPT_VERSION >= 0x030504` | `mp2p_icp_map/src/metricmap.cpp` | MRPT | 3.6.0 (no 3.5.4 release) | 2026-10-27 | no: lyrical (3.3.1) |
+| `MRPT_HAS_METRIC_MAP_POINTS_VIEW` | `mp2p_icp_map/src/metricmap.cpp` | MRPT | 3.5.3 | 2026-11-03 | no: lyrical (3.3.1) |
+| `MRPT_VERSION < 0x030600` | `FilterTransformPointCloud.cpp`, `FilterMerge.cpp` | MRPT | 3.6.0 | 2026-10-31 | no: lyrical (3.3.1) |
+
+Not listed, as optional dependencies: `MP2P_ICP_HAS_MOLA_IMU_PREINTEGRATION`, `MP2P_HAS_TBB`,
+`MP2P_HAS_SSE2`, `MP2P_HAS_AVX`.
