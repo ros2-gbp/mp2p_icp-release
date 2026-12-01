@@ -52,6 +52,30 @@ struct cli_flags
     double      arg_max_correction_deg = 5.0;
     bool        arg_estimate_only      = false;
     size_t      arg_windows            = 0;
+    double      arg_piecewise          = 0;
+    bool        arg_walls_only         = false;
+    double      arg_cluster_size       = 2.0;
+    double      arg_max_window_sigma   = 1.0;
+    double      arg_max_walls_flats    = 2.0;
+    std::string arg_windows_out;
+    std::string arg_input_tum;
+    std::string arg_output_tum;
+    bool        arg_by_submap        = false;
+    double      arg_max_link_length  = 5.0;
+    double      arg_link_weight      = 10.0;
+    double      arg_up_step_sigma    = 0.3;
+    double      arg_min_significance = -1;  // negative: the default of each mode
+
+    // partition:
+    double      arg_sample_distance    = 2.0;
+    double      arg_sample_angle_deg   = 30.0;
+    double      arg_overlap_voxel      = 0.5;
+    double      arg_overlap_max_range  = 0;
+    double      arg_overlap_decimation = 0.1;
+    double      arg_max_ncut           = 0.2;
+    double      arg_max_cut_contrast   = 0;
+    size_t      arg_min_submap_nodes   = 5;
+    std::string arg_output_colored_map;
 
     // Option handles, kept to reproduce TCLAP's isSet() semantics exactly
     // (distinguishing "not passed" from "passed with the default value").
@@ -111,6 +135,86 @@ struct cli_flags
         cmd.add_option(
             "--windows", arg_windows,
             "level-walls: also report the estimate on N equal time windows");
+        cmd.add_option(
+            "--piecewise", arg_piecewise,
+            "level-walls: level each time window of this duration [s] on its own, "
+            "interpolating between windows, instead of one rotation of the whole map");
+        cmd.add_flag(
+            "--walls-only", arg_walls_only,
+            "level-walls: use only the walls as vertical reference, not floors and ceilings");
+        cmd.add_option(
+            "--cluster-size", arg_cluster_size,
+            "level-walls: cell size grouping the normals for the uncertainty of up [m]");
+        cmd.add_option(
+            "--max-window-sigma-deg", arg_max_window_sigma,
+            "level-walls: with --piecewise, skip windows whose up is less certain than this "
+            "[deg]");
+        cmd.add_option(
+            "--max-walls-flats-deg", arg_max_walls_flats,
+            "level-walls: walls and floors, each on its own, more than this apart on up [deg] "
+            "contradict each other (sloped floors, leaning walls): the whole map is then not "
+            "leveled, and --piecewise refuses when 4 of 5 windows contradict; 0 disables");
+        cmd.add_option(
+            "--windows-out", arg_windows_out,
+            "level-walls: write one row per time window (--windows or --piecewise) to this "
+            "file");
+        cmd.add_option(
+            "--input-tum", arg_input_tum,
+            "level-walls: a trajectory (TUM format, same clock as the keyframes) to level with "
+            "the same correction as the keyframes, e.g. the dense path of the run");
+        cmd.add_option(
+            "--output-tum", arg_output_tum, "level-walls: where to save the leveled --input-tum");
+        cmd.add_flag(
+            "--by-submap", arg_by_submap,
+            "level-walls: level each place stored in the keyframes (by `sm-cli partition`) "
+            "on its own, with a correction that depends on place, not on time");
+        cmd.add_option(
+            "--max-link-length", arg_max_link_length,
+            "level-walls: with --by-submap, longest link between keyframes that observe the "
+            "same place [m]");
+        cmd.add_option(
+            "--link-weight", arg_link_weight,
+            "level-walls: with --by-submap, weight of those links against consecutive keyframes");
+        cmd.add_option(
+            "--min-significance", arg_min_significance,
+            "level-walls: level only if an up estimate (a submap, or all of them together) is at "
+            "least this many sigmas from vertical, counting a 0.1 deg systematic error of the "
+            "references; with --by-submap, also refuse a correction that leaves the whole map "
+            "more tilted than before (by over 0.1 deg); 0 disables both (default: 2 with "
+            "--by-submap, 0 otherwise)");
+        cmd.add_option(
+            "--up-step-sigma-deg", arg_up_step_sigma,
+            "level-walls: with --by-submap, stiffness of the up field: how much up may change "
+            "between two keyframes that see the same content [deg]");
+
+        cmd.add_option(
+            "--sample-distance", arg_sample_distance,
+            "partition: distance between sampled keyframes (graph nodes) [m]");
+        cmd.add_option(
+            "--sample-angle-deg", arg_sample_angle_deg,
+            "partition: rotation between sampled keyframes (graph nodes) [deg]");
+        cmd.add_option(
+            "--overlap-voxel", arg_overlap_voxel,
+            "partition: voxel size of the shared content between keyframes [m]");
+        cmd.add_option(
+            "--overlap-max-range", arg_overlap_max_range,
+            "partition: ignore points farther than this from each keyframe [m] (0: no limit)");
+        cmd.add_option(
+            "--overlap-decimation", arg_overlap_decimation,
+            "partition: voxel decimation of each keyframe before its content is compared [m]");
+        cmd.add_option(
+            "--max-ncut", arg_max_ncut,
+            "partition: split a group of keyframes only if the normalized cut is at most this");
+        cmd.add_option(
+            "--max-cut-contrast", arg_max_cut_contrast,
+            "partition: split only where no edge of the graph across the cut is stronger than "
+            "this fraction of what a node typically shares with its best neighbor (0: no test)");
+        cmd.add_option(
+            "--min-submap-nodes", arg_min_submap_nodes,
+            "partition: fewest sampled keyframes on each side of a split");
+        cmd.add_option(
+            "--output-colored-map", arg_output_colored_map,
+            "partition: also write a metric map (.mm) whose points have a 'submap' field");
 
         cmd.add_flag("-h,--help", argHelp, "Shows more detailed help for command");
         cmd.add_flag("--version", argVersion, "Shows program version and exits");
@@ -127,13 +231,25 @@ int  commandCut();  // "cut"
 int  commandInfo();  // "info"
 int  commandLevel();  // "level"
 int  commandLevelWalls();  // "level-walls"
-int  commandTrim();  // "trim"
-int  commandJoin();  // "join"
-int  commandTf();  // "tf"
-int  commandExportKF();  // "export-keyframes"
-int  commandExportRawlog();  // "export-rawlog"
+int  commandPartition();  // "partition"
+
+namespace mp2p_icp_filters
+{
+struct SimplemapPartitionParams;
+}
+/// The partition parameters given in the command line ("partition:" options)
+mp2p_icp_filters::SimplemapPartitionParams partitionParamsFromCli();
+int                                        commandTrim();  // "trim"
+int                                        commandJoin();  // "join"
+int                                        commandTf();  // "tf"
+int                                        commandExportKF();  // "export-keyframes"
+int                                        commandExportRawlog();  // "export-rawlog"
 
 mrpt::maps::CSimpleMap read_input_sm_from_cli(const std::string& fil);
+
+/// True if both paths name the same file: the same path once resolved, or,
+/// for existing files, the same file (hard links included)
+bool same_file(const std::string& a, const std::string& b);
 
 void setConsoleErrorColor();
 void setConsoleNormalColor();
