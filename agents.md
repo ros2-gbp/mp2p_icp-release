@@ -80,6 +80,20 @@ is in the `CPose3DPDFGaussian` layout `[x y z yaw pitch roll]`, translation in t
 frame. The solvers linearize in the right SE(3) tangent `pose·exp([rho, omega])`, and the
 GN `prior` information is applied in that tangent of the prior mean. Convert between the
 two only with the helpers in `covariance.h`. Guarded by `test-mp2p_covariance_conventions`.
+`InverseHessian` is analytic (closed-form tangent Jacobians in `src/tangent_jacobians.h`,
+shared with `Censi3D` and the GN solver) and must match `InverseHessianNumeric`, its
+finite-difference reference: `test-mp2p_covariance_analytic`. The GN solver's normal equations
+must match the generic `3x12 * jacob_dDexpe_de()` product: `test-mp2p_gn_tangent_jacobians`.
+
+**Cell maps (`Matcher_VoxelCell`):** a global layer implementing `NearestCellCapable`
+(`mp2p_icp_map`; e.g. `mola::VoxelStatsMap`) offers per-cell plane or Gaussian models in metric
+units; the matcher emits ordinary cov2cov pairings (cell mean, scan entity, information), so the
+GN solver and its kernel take them unchanged. `scan_side` is an explicit mode, checked against the
+local layer. All scan sides share `pair_information()`: plane `n n^T/(l0+s^2+n^T S n)+dI`, Gaussian
+`(C+s^2 I+S)^-1+dI`; S=0 is CIO-LIO's residual. Guarded by `test-mp2p_matcher_voxel_cell`.
+Scan sides: `points` (S=0); `point_covs` (per-point `cov_*` fields from
+`FilterPointCovariances`, metric k-NN covariances). Optional per-call diagnostics:
+`MP2P_ICP_VOXELCELL_FILE`.
 
 ## Filter pipeline
 
@@ -125,6 +139,9 @@ of each keyframe's metadata, the smooth up field) and `level_by_place.h` (positi
 (signature updates with `keep_signatures`, warm-started cuts, an optional clear-cut test that flags
 parts as unclear instead of cutting paths in the open). Outputs must not depend on the thread
 count: parallel loops write only their own slots, and ties break by index.
+`sm-cli level-walls` (all modes) refuses, leaving the map untouched, when its references are not
+plumb walls and level floors: walls contradicting floors, or walls off plumb by their median
+(`wall_deviation_deg()`, `--max-wall-deviation-deg`: rock, tunnels, terrain lean with their floors).
 
 ## Python bindings (`mp2p_icp_core/python/`)
 
@@ -214,15 +231,12 @@ Once ported to MRPT 3, drop the glut/freeglut3-dev dependency and delete this se
 
 ## Compatibility gates
 
-Last checked 2026-11-30, against the binary sync of humble, jazzy, kilted (active until its EOL is
-announced) and lyrical, and rosdistro for rolling (no synced binaries for its platform yet).
+Last checked 2026-12-11, against the binary sync of humble, jazzy and lyrical (kilted is EOL), and
+rosdistro for rolling (no synced binaries for its platform yet).
 MRPT is the `mrpt3` release: MRPT 3 is required, so tests against MRPT 2.x versions are dead code.
 
 | Gate | Used in | Provided by | First version | Added | In all active distros |
 |---|---|---|---|---|---|
-| `MRPT_VERSION >= 0x030504` | `mp2p_icp_map/src/metricmap.cpp` | MRPT | 3.6.0 (no 3.5.4 release) | 2026-10-27 | no: lyrical (3.3.1) |
-| `MRPT_HAS_METRIC_MAP_POINTS_VIEW` | `mp2p_icp_map/src/metricmap.cpp` | MRPT | 3.5.3 | 2026-11-03 | no: lyrical (3.3.1) |
-| `MRPT_VERSION < 0x030600` | `FilterTransformPointCloud.cpp`, `FilterMerge.cpp` | MRPT | 3.6.0 | 2026-10-31 | no: lyrical (3.3.1) |
 
 Not listed, as optional dependencies: `MP2P_ICP_HAS_MOLA_IMU_PREINTEGRATION`, `MP2P_HAS_TBB`,
 `MP2P_HAS_SSE2`, `MP2P_HAS_AVX`.
