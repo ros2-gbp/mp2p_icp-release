@@ -20,12 +20,14 @@
  */
 #pragma once
 
-#include <mp2p_icp/GravityPrior.h>
 #include <mp2p_icp/OptimalTF_Result.h>
 #include <mp2p_icp/PairWeights.h>
 #include <mp2p_icp/Pairings.h>
 #include <mp2p_icp/robust_kernels.h>
 #include <mrpt/poses/CPose3DPDFGaussianInf.h>
+
+/** Defined when gauss_newton_diagnostics() is available. */
+#define MP2P_ICP_HAS_GAUSS_NEWTON_DIAGNOSTICS 1
 
 namespace mp2p_icp
 {
@@ -56,15 +58,6 @@ struct OptimalTF_GN_Parameters
      * in that layout with mp2p_icp::information_ypr_to_tangent().
      */
     std::optional<mrpt::poses::CPose3DPDFGaussianInf> prior;
-
-    /** Optional gravity ("verticality") observation, INDEPENDENT of `prior`:
-     *  a yaw-free, rank-2 tilt constraint that never touches translation.
-     *  See mp2p_icp::GravityPrior for the residual and its properties.
-     *
-     *  Being a function of the current rotation, its linearization is rebuilt
-     *  at every Gauss-Newton iteration (unlike a fixed `prior` information).
-     */
-    std::optional<GravityPrior> gravityPrior;
 
     /** Minimum SE(3) change to stop iterating. */
     double minDelta = 1e-7;
@@ -108,14 +101,6 @@ struct OptimalTF_GN_Parameters
      *  modeled covariances do not capture, and the prior is otherwise drowned. */
     double cov2cov_alpha = 1.0;
 
-    /** If true (default) and a prior is provided, automatically balance the
-     *  cov2cov data block against the prior using a Birge-ratio-style global
-     *  scale of the modeled per-pair covariances:
-     *    κ = max(1, χ²_cc / (3·N_cc − 6))
-     *  evaluated at each iteration's current residuals; the cov2cov block of
-     *  H and g is then scaled by 1/κ. Has no effect when the prior is absent. */
-    bool cov2cov_auto_balance_with_prior = true;
-
     bool verbose = false;
 };
 
@@ -131,6 +116,30 @@ struct OptimalTF_GN_Parameters
 [[nodiscard]] bool optimal_tf_gauss_newton(
     const Pairings& in, OptimalTF_Result& result,
     const OptimalTF_GN_Parameters& gnParams = OptimalTF_GN_Parameters());
+
+/** Read-only statistics of the optimal_tf_gauss_newton() calls made by the
+ *  calling thread since the last gauss_newton_diagnostics_reset(). Meant for
+ *  diagnostics of the cov2cov block, which are not observable from the
+ *  solution. Collecting them never changes a solve.
+ */
+struct GaussNewtonDiagnostics
+{
+    /** Number of optimal_tf_gauss_newton() calls. */
+    size_t calls = 0;
+    /** Number of inner Gauss-Newton iterations, over all calls. */
+    size_t inner_iterations = 0;
+    /** Robust-weighted chi-square of the cov2cov block and its pairing count,
+     *  on the last inner iteration. */
+    double last_chi2_cov2cov = 0;
+    size_t last_n_cov2cov    = 0;
+};
+
+/** Clears the statistics returned by gauss_newton_diagnostics() for the
+ *  calling thread. */
+void gauss_newton_diagnostics_reset();
+
+/** Statistics of the calls made by the calling thread since the last reset. */
+GaussNewtonDiagnostics gauss_newton_diagnostics();
 
 /** @} */
 
