@@ -7,7 +7,6 @@ set(lib_name mp2p_icp) # we cannot use PROJECT_NAME here, since catkin requires 
 set(LIB_SRCS
   src/covariance.cpp
   src/errorTerms.cpp
-  src/GravityPrior.cpp
   src/IcpCovFeatures.cpp
   src/LearnedCovariance.cpp
   src/LearnedCovarianceEstimator.cpp
@@ -16,6 +15,7 @@ set(LIB_SRCS
   src/LogRecord.cpp
   src/Matcher_Adaptive.cpp
   src/Matcher_Cov2Cov.cpp
+  src/Matcher_VoxelCell.cpp
   src/Matcher_Point2Line.cpp
   src/Matcher_NDT_Blend.cpp
   src/Matcher_Point2Plane.cpp
@@ -41,6 +41,7 @@ set(LIB_SRCS
   src/Solver_Horn.cpp
   src/Solver_OLAE.cpp
   src/Solver.cpp
+  src/tangent_jacobians.h
   src/visit_correspondences.h
   src/WeightParameters.cpp
   #
@@ -55,6 +56,7 @@ set(LIB_PUBLIC_HDRS
   include/mp2p_icp/LogRecord.h
   include/mp2p_icp/Matcher_Adaptive.h
   include/mp2p_icp/Matcher_Cov2Cov.h
+  include/mp2p_icp/Matcher_VoxelCell.h
   include/mp2p_icp/Matcher_Point2Line.h
   include/mp2p_icp/Matcher_NDT_Blend.h
   include/mp2p_icp/Matcher_Point2Plane.h
