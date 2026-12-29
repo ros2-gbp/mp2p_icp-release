@@ -46,6 +46,7 @@ set(LIB_SRCS
   src/FilterRangeBiasCorrection.cpp
   src/FilterRemoveByVoxelOccupancy.cpp
   src/FilterRemovePointCloudField.cpp
+  src/FilterSetPointCloudField.cpp
   src/FilterRenameLayer.cpp
   src/FilterNormals.cpp
   src/FilterPointCovariances.cpp
@@ -71,6 +72,7 @@ set(LIB_SRCS
   src/plane_segmentation.cpp
   src/simplemap_partition.cpp
   src/sm2mm.cpp
+  src/VoxelNumbering.cpp
   #
   src/register.cpp # This must be last
 )
@@ -108,6 +110,7 @@ set(LIB_PUBLIC_HDRS
   include/mp2p_icp_filters/FilterRemoveByVoxelOccupancy.h
   include/mp2p_icp_filters/FilterRenameLayer.h
   include/mp2p_icp_filters/FilterRemovePointCloudField.h
+  include/mp2p_icp_filters/FilterSetPointCloudField.h
   include/mp2p_icp_filters/FilterNormals.h
   include/mp2p_icp_filters/FilterPointCovariances.h
   include/mp2p_icp_filters/FilterSOR.h
@@ -188,6 +191,16 @@ if(MP2P_ARCH_INTEL_COMPATIBLE)
     PROPERTIES COMPILE_DEFINITIONS "MP2P_HAS_SSE2=1;MP2P_HAS_AVX=1")
 endif()
 
+
+# The kernels for view vectors must round alike in all processors: no fused multiply-add, even if
+# the architecture or the flags of the user allow it.
+if(NOT MSVC)
+  set_property(SOURCE
+    src/Generator.cpp
+    src/Generator_view_vector_sse2.cpp
+    src/Generator_view_vector_avx.cpp
+    APPEND PROPERTY COMPILE_OPTIONS "-ffp-contract=off")
+endif()
 
 if (TBB_FOUND AND MP2PICP_USE_TBB)
   target_compile_definitions(${PROJECT_NAME} PRIVATE MP2P_HAS_TBB)
