@@ -45,9 +45,24 @@ Build via colcon only (except the Python wheel). Each library exports its own CM
 
 ## CLI applications
 
-Argument parsing uses CLI11. Core: `mm2kml`, `mm2las`, `mm2ply`, `mm2txt`, `mm2grid`, `mm-filter`,
-`mm-info`, `mm-georef`, `mm-merge`, `sm2mm`, `sm-cli`, `icp-run`, `kitti2mm`, `txt2mm`,
-`rawlog-filter`. Viz: `mm-viewer`, `mm-render` (off-screen, no GUI), `icp-log-viewer`.
+Argument parsing uses CLI11. Each app has one role, set by what it reads and writes. A new
+feature goes to the app whose role it fits, never to whichever one is at hand:
+
+- `sm2mm`: the **only** app that builds a metric map (`.mm`) from a simple-map, always through
+  a user pipeline (de-skew, filters, layers). Anything a map built from keyframes should carry
+  (e.g. the place of each keyframe) is a pipeline variable or a filter, not an option of
+  another app.
+- `sm-cli`: simple-map in; simple-map, trajectory (TUM), rawlog or text out (inspect, cut,
+  join, transform, level, partition). It **never writes `.mm` files**; it may build clouds in
+  memory with `simplemap_to_metricmap()` for its own analysis (e.g. `level-walls`).
+- `.mm` in: `mm-filter` (`.mm` to `.mm` through a pipeline), `mm-merge`, `mm-georef`,
+  `mm-info`, and the exports `mm2las`, `mm2ply`, `mm2txt`, `mm2kml`, `mm2grid`.
+- Other formats to `.mm`: `txt2mm` (CSV/TXT), `kitti2mm` (KITTI `.bin`).
+- `rawlog-filter`: rawlog to rawlog through a pipeline. `icp-run`: one ICP run between two
+  clouds or maps.
+- Viz: `mm-viewer` and `mm-render` (off-screen, no GUI) show `.mm` files; `icp-log-viewer`
+  shows ICP logs.
+
 The PLY, LAS and TXT writers of `mm2ply`, `mm2las` and `mm2txt` live in `mp2p_icp_map`
 (`point_cloud_export.h`), shared with the Python API.
 
@@ -82,7 +97,8 @@ GN `prior` information is applied in that tangent of the prior mean. Convert bet
 two only with the helpers in `covariance.h`. Guarded by `test-mp2p_covariance_conventions`.
 `InverseHessian` is analytic (closed-form tangent Jacobians in `src/tangent_jacobians.h`,
 shared with `Censi3D` and the GN solver) and must match `InverseHessianNumeric`, its
-finite-difference reference: `test-mp2p_covariance_analytic`. The GN solver's normal equations
+finite-difference reference: `test-mp2p_covariance_analytic`. Pairings that do not determine the
+pose give a `1e6` diagonal, never an exception. The GN solver's normal equations
 must match the generic `3x12 * jacob_dDexpe_de()` product: `test-mp2p_gn_tangent_jacobians`.
 
 **Cell maps (`Matcher_VoxelCell`):** a global layer implementing `NearestCellCapable`
@@ -92,7 +108,11 @@ GN solver and its kernel take them unchanged. `scan_side` is an explicit mode, c
 local layer. All scan sides share `pair_information()`: plane `n n^T/(l0+s^2+n^T S n)+dI`, Gaussian
 `(C+s^2 I+S)^-1+dI`; S=0 is CIO-LIO's residual. Guarded by `test-mp2p_matcher_voxel_cell`.
 Scan sides: `points` (S=0); `point_covs` (per-point `cov_*` fields from
-`FilterPointCovariances`, metric k-NN covariances). Optional per-call diagnostics:
+`FilterPointCovariances`, metric k-NN covariances). `thin_cell_rings` (0: off): cells fed by fewer
+scan lines (`CellRef::rings`, 0 = unknown = never thin) define no normal, so they are paired as
+Gaussians, without information along the scan point's elevation direction, and are left out of
+the pair count, down to a quarter of the pairings (a bound on the scale). `gaussian_weight` (1)
+scales the pairings with Gaussian and thin cells relative to those with planes. Optional per-call diagnostics:
 `MP2P_ICP_VOXELCELL_FILE`.
 
 ## Filter pipeline
@@ -135,7 +155,8 @@ not break anything.
 `graph_partition.h` (sparse normalized cuts: Lanczos Fiedler vector plus a sweep cut, Eigen only),
 `simplemap_partition.h` (submaps of keyframes that see the same place, stored as the `place` entry
 of each keyframe's metadata, the smooth up field) and `level_by_place.h` (positions solved on a graph, not integrated in time). Used by
-`sm-cli partition` and `sm-cli level-walls --by-submap`, and by live partitions of growing maps
+`sm-cli partition`, `sm-cli info` (lists the stored places), `sm-cli level-walls --by-submap`, sm2mm
+(the `place_id` variable, with `FilterSetPointCloudField`), and by live partitions of growing maps
 (signature updates with `keep_signatures`, warm-started cuts, an optional clear-cut test that flags
 parts as unclear instead of cutting paths in the open). Outputs must not depend on the thread
 count: parallel loops write only their own slots, and ties break by index.
