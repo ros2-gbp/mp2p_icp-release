@@ -26,6 +26,13 @@
 
 #include <Eigen/Dense>
 #include <cmath>
+#include <optional>
+#include <vector>
+
+#if defined(MP2P_HAS_TBB)
+#include <tbb/blocked_range.h>
+#include <tbb/parallel_for.h>
+#endif
 
 #include "tangent_jacobians.h"
 
@@ -39,6 +46,33 @@ using internal::jacobian_pl2pl;
 using internal::jacobian_point;
 using internal::jacobian_pt2ln;
 using internal::jacobian_pt2pl;
+
+/** The covariance of a pose that the pairings do not determine. */
+mrpt::math::CMatrixDouble66 covariance_undetermined()
+{
+    mrpt::math::CMatrixDouble66 cov;
+    cov.setDiagonal(1e6);
+    return cov;
+}
+
+/** Inverse of a Gauss-Newton Hessian, or nothing if it is not finite and
+ *  positive definite: too few pairings, or a direction they do not constrain. */
+std::optional<mrpt::math::CMatrixDouble66> inverse_of_hessian(
+    const mrpt::math::CMatrixDouble66& hessian)
+{
+    if (!hessian.asEigen().allFinite())
+    {
+        return std::nullopt;
+    }
+    const Eigen::LLT<M6> llt(hessian.asEigen());
+    if (llt.info() != Eigen::Success)
+    {
+        return std::nullopt;
+    }
+    mrpt::math::CMatrixDouble66 inv;
+    inv.asEigen() = llt.solve(M6::Identity());
+    return inv;
+}
 
 /** Apply the per-axis floor (in std-dev) to the diagonal of `cov`. */
 void apply_floor(mrpt::math::CMatrixDouble66& cov, const CovarianceParameters& p)
@@ -185,14 +219,18 @@ mrpt::math::CMatrixDouble66 covariance_inverse_hessian_numeric(
 
     const mrpt::math::CMatrixDouble66 hessian(jacob.asEigen().transpose() * jacob.asEigen());
 
-    mrpt::math::CMatrixDouble66 cov = hessian.inverse_LLt();
+    auto cov = inverse_of_hessian(hessian);
+    if (!cov)
+    {
+        return covariance_undetermined();
+    }
 
     mrpt::math::CVectorDouble errAtOpt;
     errorLambda(xInitial, lmbParams, errAtOpt);
     scale_by_residual_variance(
-        cov, errAtOpt.asEigen().squaredNorm(), static_cast<size_t>(errAtOpt.size()));
+        *cov, errAtOpt.asEigen().squaredNorm(), static_cast<size_t>(errAtOpt.size()));
 
-    return cov;
+    return *cov;
 }
 
 /** Jacobian of the right tangent perturbation eps of `pose` with respect to
@@ -273,13 +311,17 @@ mrpt::math::CMatrixDouble66 covariance_inverse_hessian(
     mrpt::math::CMatrixDouble66 hessian;
     hessian.asEigen() = D.transpose() * H * D;
 
-    mrpt::math::CMatrixDouble66 cov = hessian.inverse_LLt();
+    auto cov = inverse_of_hessian(hessian);
+    if (!cov)
+    {
+        return covariance_undetermined();
+    }
 
     const size_t m = 3 * (in.paired_pt2pt.size() + in.paired_pt2ln.size() + in.paired_pt2pl.size() +
                           in.paired_pl2pl.size() + in.paired_cov2cov.size());
-    scale_by_residual_variance(cov, chi2, m);
+    scale_by_residual_variance(*cov, chi2, m);
 
-    return cov;
+    return *cov;
 }
 
 /** Censi-style sandwich H^{-1} M H^{-1}, computed analytically using the
@@ -313,14 +355,53 @@ mrpt::math::CMatrixDouble66 covariance_censi3d(
         accum_3x6(jacobian_point(R, pr.local), Sigma_iso_pt2pt);
     }
 
-    // cov2cov: per-pair Sigma_z = inv(cov_inv).
-    for (const auto& pr : in.paired_cov2cov)
+    // cov2cov: per-pair Sigma_z = inv(cov_inv), maybe bounded.
+    const double minInfo = p.max_pair_sigma > 0 ? 1.0 / (p.max_pair_sigma * p.max_pair_sigma) : 0.0;
+    const auto   sigmaOf = [&](const point_with_cov_pair_t& pr) -> Eigen::Matrix3d
     {
         const Eigen::Matrix3d cov_inv = pr.cov_inv.asEigen().cast<double>();
-        // Use LDLT-based solve to avoid forming an explicit inverse on
-        // ill-conditioned matrices.
-        const Eigen::Matrix3d Sigma_z = cov_inv.ldlt().solve(Eigen::Matrix3d::Identity());
-        accum_3x6(jacobian_point(R, pr.local), Sigma_z);
+        Eigen::Matrix3d       Sigma_z;
+        // Assigned, not returned as expressions: Eigen evaluates them in another
+        // order then, which changes the last digits.
+        if (minInfo > 0)
+        {
+            Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> es;
+            es.computeDirect(cov_inv);
+            const Eigen::Vector3d variances = es.eigenvalues().cwiseMax(minInfo).cwiseInverse();
+            Sigma_z = es.eigenvectors() * variances.asDiagonal() * es.eigenvectors().transpose();
+        }
+        else
+        {
+            // Use LDLT-based solve to avoid forming an explicit inverse on
+            // ill-conditioned matrices.
+            Sigma_z = cov_inv.ldlt().solve(Eigen::Matrix3d::Identity());
+        }
+        return Sigma_z;
+    };
+
+    // Most of the cost is here, in independent terms. They are added up later, one by
+    // one and in order, so the result does not depend on the number of threads.
+    std::vector<Eigen::Matrix3d> sigmas(in.paired_cov2cov.size());
+#if defined(MP2P_HAS_TBB)
+    constexpr size_t GRAIN_SIZE = 256;
+    tbb::parallel_for(
+        tbb::blocked_range<size_t>(0, sigmas.size(), GRAIN_SIZE),
+        [&](const tbb::blocked_range<size_t>& r)
+        {
+            for (size_t i = r.begin(); i < r.end(); i++)
+            {
+                sigmas[i] = sigmaOf(in.paired_cov2cov[i]);
+            }
+        });
+#else
+    for (size_t i = 0; i < sigmas.size(); i++)
+    {
+        sigmas[i] = sigmaOf(in.paired_cov2cov[i]);
+    }
+#endif
+    for (size_t i = 0; i < sigmas.size(); i++)
+    {
+        accum_3x6(jacobian_point(R, in.paired_cov2cov[i].local), sigmas[i]);
     }
 
     // Other 3-D residual pairings: fall back to isotropic noise.
@@ -344,9 +425,7 @@ mrpt::math::CMatrixDouble66 covariance_censi3d(
     const auto      d = Hldlt.vectorD();
     if ((d.array().abs() < 1e-12).any() || !d.allFinite())  // safety numerical check
     {
-        mrpt::math::CMatrixDouble66 covFallback;
-        covFallback.setDiagonal(1e6);
-        return covFallback;
+        return covariance_undetermined();
     }
     const M6 Hinv_M    = Hldlt.solve(M);
     const M6 cov_eigen = Hldlt.solve(Hinv_M.transpose()).transpose();
@@ -366,8 +445,7 @@ mrpt::math::CMatrixDouble66 mp2p_icp::covariance(
 {
     if (in.empty())
     {
-        mrpt::math::CMatrixDouble66 cov;
-        cov.setDiagonal(1e6);
+        auto cov = covariance_undetermined();
         apply_floor(cov, param);
         return cov;
     }
@@ -397,6 +475,7 @@ void CovarianceParameters::load_from(const mrpt::containers::yaml& p)
         method = mrpt::typemeta::TEnumType<Method>::name2value(p["method"].as<std::string>());
     }
     MCP_LOAD_OPT(p, defaultPointSigma);
+    MCP_LOAD_OPT(p, max_pair_sigma);
     MCP_LOAD_OPT(p, floor_sigma_xyz);
     MCP_LOAD_OPT(p, floor_sigma_angles);
     if (p.has("floor_sigma_angles_deg"))
@@ -411,6 +490,7 @@ void CovarianceParameters::save_to(mrpt::containers::yaml& p) const
 {
     p["method"] = mrpt::typemeta::TEnumType<Method>::value2name(method);
     MCP_SAVE(p, defaultPointSigma);
+    MCP_SAVE(p, max_pair_sigma);
     MCP_SAVE(p, floor_sigma_xyz);
     MCP_SAVE(p, floor_sigma_angles);
     MCP_SAVE(p, finDif_xyz);
