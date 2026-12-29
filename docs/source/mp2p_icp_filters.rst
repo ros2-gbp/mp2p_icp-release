@@ -659,6 +659,7 @@ Filter: `FilterDecimateVoxels`
 * **voxel\_filter\_resolution** (``float``, default: `1.0f`): Size of each voxel edge (m).
 
 * **use\_tsl\_robin\_map** (``bool``, default: `true`): Whether to use `tsl::robin_map` (faster at any cloud size) or `std::map` (slower, but with somewhat lower peak memory usage) as the container implementation.
+  It has no effect with `DecimateMethod::ClosestToAverage` and `DecimateMethod::VoxelAverage`, which use neither of them.
 
 * **minimum\_input\_points\_to\_filter** (:cpp:type:`uint32\_t`, default: `0`): If the total number of input points is less than this, all points are passed through without decimation.
 
@@ -671,6 +672,10 @@ Filter: `FilterDecimateVoxels`
   * **DecimateMethod::ClosestToAverage**: Picks the point closest to the average position of all voxel points.
   * **DecimateMethod::VoxelAverage**: Calculates and uses the average position of all voxel points (a new point), with the other per-point fields of the point closest to it.
   * **DecimateMethod::RandomPoint**: Picks one of the voxel points at random.
+
+  With `DecimateMethod::ClosestToAverage` and `DecimateMethod::VoxelAverage`, output points are sorted by the first input point of their voxels.
+  If ``flatten_to`` is used, each :math:`(x,y)` cell keeps the point of the first of its voxels in that same order.
+  With the other methods, the order is that of the container.
 
 * **minimum_points_per_voxel** (:cpp:enum:`uint32_t`, default: `0`): Minimum number of points in each voxel to use that voxel output.
   It applies to all `decimate_method` options, except `DecimateMethod::FirstPoint`.
@@ -766,12 +771,19 @@ Filter: `FilterDeskew`
   If `false`, the IMU methods use `twist` only as a fallback, and take the velocity sample of the
   `LocalVelocityBuffer` at its own stamp, integrating the IMU from there (e.g. a state estimator's velocity at the
   previous scan, carried to this one with the IMU). If no velocity sample falls within the sample
-  window (twice the scan time span around t=0), a defined `twist` is used at t=0 as with `true`.
+  window (twice the scan time span around t=0, see `time_span_layer`), a defined `twist` is used at t=0 as with `true`.
   Requires `mola_imu_preintegration` newer than 3.0.1 to rotate that sample into the frame of t=0.
 
 * **ignore\_accelerometer** (``bool``, default: `false`):
   If `true`, the IMU methods integrate only the gyroscope: the velocity at t=0 (or that of the
   buffer's sample) is held constant over the scan.
+
+* **time\_span\_layer** (:cpp:type:`std::string`, default: empty, the input layer):
+  With the IMU methods, the layer whose per-point times give the time span of the sweep, which sets the sample
+  window. Set it to the unfiltered cloud (e.g. `raw`) if the input layer was filtered before, for instance by range:
+  the points left may cover only a small part of the sweep, and a window sized after them may miss the samples that the
+  integration starts from. Such a cloud would be passed through without de-skew (with a throttled warning, and counted in
+  `clouds_without_deskew()`), or de-skewed with the `twist` at t=0 instead of the buffer's velocity.
 
 * **points\_already\_global** (``bool``, default: `false`):
   If `true`, the input points are already expressed in global coordinates (e.g. in sm2mm pipelines).
@@ -911,6 +923,8 @@ This uses the target layer's standard `insertObservation()` method.
 * **input\_layer\_in\_local\_coordinates** (``bool``, default: `false`): If `true`, the `input\_pointcloud\_layer` is assumed to be in the vehicle frame and is transformed by `robot\_pose` before insertion.
 
 * **robot\_pose** (:cpp:type:`mrpt::math::TPose3D`): The pose of the robot/vehicle. Required if `input\_layer\_in\_local\_coordinates` is `true`.
+
+* **min\_distance\_to\_target** (:cpp:type:`double`, default: `0`): If larger than zero, only the points without any point of the target layer closer than this distance [m] are inserted, e.g. to add the surfaces that a map does not hold yet without a second copy of the rest. It may be a formula. The target layer must support nearest neighbor queries. The points of the input are not compared with each other, and those that are not finite are dropped.
 
 .. code-block:: yaml
 
@@ -1534,6 +1548,42 @@ in the map to a new name. If a layer with the output name already exists, it is 
           input_layer: 'raw_points'
           output_layer: 'processed_points'
           fail_if_input_layer_does_not_exist: true
+
+|
+
+---
+
+Filter: `FilterSetPointCloudField`
+------------------------------------
+
+**Description**: Sets a ``float`` field of every point of a point cloud layer to one value, registering the field if the
+layer does not have it yet. The value may be a formula of the pipeline variables, so in ``sm2mm`` it can tag the points
+of each keyframe with something about that keyframe, e.g. ``place_id``, the place stored in its metadata (-1 if none;
+see :ref:`sm2mm pipelines <sm2mm_pipelines>`).
+
+**Important**: in ``sm2mm``, apply it to the layer of the keyframe being processed (e.g. ``deskewed``), before it is
+merged into the layers that accumulate the map: applied to one of those, it would set the field of all the points so far.
+The layer must be able to hold custom fields (e.g. ``mrpt::maps::CGenericPointsMap``, not ``CSimplePointsMap``), and a
+field of that name and another type is an error.
+
+**Parameters**:
+
+* **pointcloud_layer** (:cpp:type:`std::string`, default: `raw`): The point cloud layer to process.
+
+* **field_name** (:cpp:type:`std::string`, required): The field to set (e.g. ``place``).
+
+* **value** (``double``, required): The value of the field in all points: a number or a formula of the pipeline variables.
+
+.. code-block:: yaml
+
+    filters:
+      #...
+      # Tag the points of each keyframe with its place:
+      - class_name: mp2p_icp_filters::FilterSetPointCloudField
+        params:
+          pointcloud_layer: 'deskewed'
+          field_name: 'place'
+          value: 'place_id'
 
 |
 
