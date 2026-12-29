@@ -33,8 +33,12 @@
 #include <array>
 #include <cmath>
 #include <iostream>
+#include <limits>
 #include <map>
+#include <string>
 #include <tuple>
+#include <utility>
+#include <vector>
 
 namespace
 {
@@ -326,6 +330,193 @@ void test_weights_and_gates()
     std::cout << "test_weights_and_gates: OK\n";
 }
 
+/// A horizontal plane cell seen at 60 m along x, wider along y, with a given
+/// number of scan lines, and the scan point on its mean, in the map frame.
+constexpr double THIN_CELL_VAR[3] = {4e-4, 2e-2, 1e-5};
+
+mrpt::math::TPoint3Df addCellWithRings(TestCellMap& map, size_t i, uint8_t rings)
+{
+    const mrpt::math::TPoint3Df pt(60.25f, 0.25f + 0.5f * static_cast<float>(i), 0.25f);
+    map.addPlane(pt, {0, 0, 1}, static_cast<float>(THIN_CELL_VAR[2]));
+    auto& cell  = map.cells.at(TestCellMap::keyOf(pt));
+    cell.cov[0] = static_cast<float>(THIN_CELL_VAR[0]);
+    cell.cov[3] = static_cast<float>(THIN_CELL_VAR[1]);
+    cell.cov[5] = static_cast<float>(THIN_CELL_VAR[2]);
+    cell.rings  = rings;
+    return pt;
+}
+
+/// The expected information of that cell as a thin one, for a scan point
+/// `local` seen from `pose` and an elevation sigma [deg]. The elevation
+/// direction comes from a numeric derivative, not from the formula under test.
+Eigen::Matrix3d thinInformation(
+    const mrpt::poses::CPose3D& pose, const mrpt::math::TPoint3D& local, double sigmaDeg,
+    unsigned rings)
+{
+    const double range = local.norm();
+    const double az    = std::atan2(local.y, local.x);
+    const double el    = std::asin(local.z / range);
+
+    const auto atElevation = [&](double e)
+    {
+        const mrpt::math::TPoint3D p(
+            range * std::cos(e) * std::cos(az), range * std::cos(e) * std::sin(az),
+            range * std::sin(e));
+        const auto g = pose.composePoint(p);
+        return Eigen::Vector3d(g.x, g.y, g.z);
+    };
+    constexpr double      STEP = 1e-6;
+    const Eigen::Vector3d dpde = (atElevation(el + STEP) - atElevation(el - STEP)) / (2 * STEP);
+
+    Eigen::Matrix3d C =
+        Eigen::Vector3d(THIN_CELL_VAR[0], THIN_CELL_VAR[1], THIN_CELL_VAR[2]).asDiagonal();
+    C += SIGMA * SIGMA * Eigen::Matrix3d::Identity();
+    C += mrpt::square(mrpt::DEG2RAD(sigmaDeg)) / rings * dpde * dpde.transpose();
+    return C.inverse() + DELTA * Eigen::Matrix3d::Identity();
+}
+
+Eigen::Matrix3d informationOf(const mp2p_icp::Pairings& p, size_t i)
+{
+    return p.paired_cov2cov.at(i).cov_inv.asEigen().cast<double>();
+}
+
+// Cells fed by few scan lines are paired by their full covariance, without the
+// elevation direction, from any pose.
+void test_thin_cells()
+{
+    // One, two and three scan lines, and an unknown number of them:
+    const std::vector<uint8_t> rings = {1, 2, 3, 0};
+
+    const double full = 1.0 / (THIN_CELL_VAR[2] + SIGMA * SIGMA) + DELTA;
+
+    const std::vector<mrpt::poses::CPose3D> poses = {
+        mrpt::poses::CPose3D(),
+        mrpt::poses::CPose3D::FromXYZYawPitchRoll(3.0, -8.0, 5.0, 0.9, 0.35, -0.25)};
+
+    for (const auto& pose : poses)
+    {
+        auto                              map  = std::make_shared<TestCellMap>();
+        auto                              scan = mrpt::maps::CSimplePointsMap::Create();
+        std::vector<mrpt::math::TPoint3D> locals;
+        for (size_t i = 0; i < rings.size(); i++)
+        {
+            const auto g = addCellWithRings(*map, i, rings.at(i));
+            const auto l = pose.inverseComposePoint(mrpt::math::TPoint3D(g));
+            locals.push_back(l);
+            scan->insertPoint(l.x, l.y, l.z);
+        }
+
+        // Off by default: all of them are planes.
+        {
+            const auto o = runMatcher(makeMatcher(), map, scan, pose);
+            ASSERT_EQUAL_(o.paired_cov2cov.size(), rings.size());
+            for (size_t i = 0; i < rings.size(); i++)
+            {
+                ASSERT_NEAR_(informationOf(o, i)(2, 2), full, 1e-3 * full);
+                ASSERT_LT_(informationOf(o, i)(0, 0), 1.0);
+            }
+        }
+        // The first two are thin, for the default and for a given sigma:
+        const std::string on = "thin_cell_rings: 3\n";
+        for (const double sigmaDeg : {10.0, 0.1})
+        {
+            const std::string sigma =
+                "thin_cell_elevation_sigma_deg: " + std::to_string(sigmaDeg) + "\n";
+            const auto o =
+                runMatcher(makeMatcher(sigmaDeg == 10.0 ? on : on + sigma), map, scan, pose);
+            ASSERT_EQUAL_(o.paired_cov2cov.size(), rings.size());
+            for (size_t i = 0; i < 2; i++)
+            {
+                const auto expected = thinInformation(pose, locals.at(i), sigmaDeg, rings.at(i));
+                ASSERT_LT_(maxRelDiff(informationOf(o, i), expected), 1e-3);
+            }
+            for (size_t i = 2; i < rings.size(); i++)
+            {
+                ASSERT_NEAR_(informationOf(o, i)(2, 2), full, 1e-3 * full);
+                ASSERT_LT_(informationOf(o, i)(0, 0), 1.0);
+            }
+        }
+    }
+    std::cout << "test_thin_cells: OK\n";
+}
+
+// `gaussian_weight` scales the pairings with Gaussian and thin cells, not those with planes.
+void test_gaussian_weight()
+{
+    auto map  = std::make_shared<TestCellMap>();
+    auto scan = mrpt::maps::CSimplePointsMap::Create();
+
+    scan->insertPoint(addCellWithRings(*map, 0, 4));
+    scan->insertPoint(addCellWithRings(*map, 1, 2));
+    const mrpt::math::TPoint3Df gaussian(5.25f, 0.25f, 0.25f);
+    map->addGaussian(gaussian, {1e-3f, 0.0f, 0.0f, 2e-3f, 0.0f, 3e-3f});
+    scan->insertPoint(gaussian);
+
+    const std::string thin = "thin_cell_rings: 3\n";
+    const auto        base = runMatcher(makeMatcher(thin), map, scan);
+    const auto        half = runMatcher(makeMatcher(thin + "gaussian_weight: 0.5\n"), map, scan);
+    ASSERT_EQUAL_(base.paired_cov2cov.size(), 3U);
+    ASSERT_EQUAL_(half.paired_cov2cov.size(), 3U);
+
+    const std::array<double, 3> expected = {1.0, 0.5, 0.5};
+    for (size_t i = 0; i < expected.size(); i++)
+    {
+        const Eigen::Matrix3d ref = expected.at(i) * informationOf(base, i);
+        ASSERT_LT_(maxRelDiff(informationOf(half, i), ref), TOL_RELATIVE);
+    }
+    std::cout << "test_gaussian_weight: OK\n";
+}
+
+// Thin cells are left out of the count of `pairs_reference_count`, down to a
+// quarter of the pairings; gated pairings do not count at all.
+void test_thin_cells_pair_count()
+{
+    // The scale of a scan with `nThin` thin cells and `nOther` other ones, read
+    // from the elevation-free azimuth information of a thin cell:
+    const auto scaleOf = [](size_t nThin, size_t nOther, bool gatedThin)
+    {
+        auto map  = std::make_shared<TestCellMap>();
+        auto scan = mrpt::maps::CSimplePointsMap::Create();
+        for (size_t i = 0; i < nThin + nOther; i++)
+        {
+            const auto g = addCellWithRings(*map, i, i < nThin ? 1 : 5);
+            scan->insertPointFast(g.x, g.y, g.z);
+        }
+        if (gatedThin)
+        {
+            // A thin cell whose point is many sigmas away along the range:
+            const auto g = addCellWithRings(*map, nThin + nOther, 1);
+            scan->insertPointFast(g.x + 0.2f, g.y, g.z);
+        }
+        const std::string cfg = "thin_cell_rings: 3\nmax_mahalanobis: 5\n";
+        const auto        a   = runMatcher(makeMatcher(cfg), map, scan);
+        const auto b = runMatcher(makeMatcher(cfg + "pairs_reference_count: 12\n"), map, scan);
+        ASSERT_EQUAL_(a.paired_cov2cov.size(), nThin + nOther);
+        ASSERT_EQUAL_(b.paired_cov2cov.size(), nThin + nOther);
+
+        const double scale = informationOf(b, 0)(1, 1) / informationOf(a, 0)(1, 1);
+        for (size_t i = 0; i < nThin + nOther; i++)
+        {
+            // All the pairings share it:
+            ASSERT_LT_(
+                maxRelDiff(informationOf(b, i), Eigen::Matrix3d(scale * informationOf(a, i))),
+                1e-3);
+        }
+        return scale;
+    };
+
+    constexpr double TOL = 1e-3;
+    ASSERT_NEAR_(scaleOf(0, 4, false), 12.0 / 4, TOL);
+    ASSERT_NEAR_(scaleOf(2, 2, false), 12.0 / 2, TOL);
+    ASSERT_NEAR_(scaleOf(6, 2, false), 12.0 / 2, TOL);  // exactly a quarter
+    ASSERT_NEAR_(scaleOf(7, 1, false), 12.0 / 2, TOL);  // the lower bound
+    ASSERT_NEAR_(scaleOf(8, 0, false), 12.0 / 2, TOL);  // thin cells only
+    ASSERT_NEAR_(scaleOf(2, 2, true), 12.0 / 2, TOL);
+    ASSERT_NEAR_(scaleOf(8, 0, true), 12.0 / 2, TOL);
+
+    std::cout << "test_thin_cells_pair_count: OK\n";
+}
+
 // Entities on cells that exist but are not active are left out of the paired
 // ratio; entities outside the map count as failures.
 void test_paired_ratio_ignores_immature_cells()
@@ -342,6 +533,16 @@ void test_paired_ratio_ignores_immature_cells()
     const auto out = runMatcher(makeMatcher(), map, scan);
     ASSERT_EQUAL_(out.paired_cov2cov.size(), 1U);
     ASSERT_EQUAL_(out.potential_pairings, 2U);
+
+    ASSERT_NEAR_(out.paired_ratio(), 0.5, 1e-9);
+
+    // The same pairings, without any effect on the ratio of other matchers:
+    auto all               = mp2p_icp::Pairings();
+    all.potential_pairings = 10;
+    all.paired_cov2cov.resize(4);
+    all.push_back(runMatcher(makeMatcher("count_in_paired_ratio: false\n"), map, scan));
+    ASSERT_EQUAL_(all.paired_cov2cov.size(), 5U);
+    ASSERT_NEAR_(all.paired_ratio(), 0.4, 1e-9);
     std::cout << "test_paired_ratio_ignores_immature_cells: OK\n";
 }
 
@@ -406,6 +607,86 @@ void test_point_covs_scan_side()
         ASSERT_(thrown);
     }
     std::cout << "test_point_covs_scan_side: OK\n";
+}
+
+// Points that are not finite cannot be paired, so they do not count as potential
+// pairings. The others keep their indices and their own covariances.
+void test_invalid_points_are_not_counted()
+{
+    constexpr float nan = std::numeric_limits<float>::quiet_NaN();
+    constexpr float inf = std::numeric_limits<float>::infinity();
+
+    auto map = std::make_shared<TestCellMap>();
+    map->addPlane({0.25f, 0.25f, 0.25f}, {0, 0, 1}, 0.0f);
+
+    auto                                 scan   = mrpt::maps::CGenericPointsMap::Create();
+    constexpr std::array<const char*, 6> fields = {"cov_xx", "cov_xy", "cov_xz",
+                                                   "cov_yy", "cov_yz", "cov_zz"};
+    for (const char* f : fields)
+    {
+        scan->registerField_float(f);
+    }
+    const auto addPoint = [&](const mrpt::math::TPoint3Df& p, float var)
+    {
+        scan->insertPointFast(p.x, p.y, p.z);
+        for (size_t k = 0; k < fields.size(); k++)
+        {
+            scan->insertPointField_float(fields[k], (k == 0 || k == 3 || k == 5) ? var : 0.0f);
+        }
+    };
+    addPoint({nan, nan, nan}, 0.5f);
+    addPoint({0.10f, 0.20f, 0.25f}, 0.01f);
+    addPoint({nan, 0.20f, 0.20f}, 0.5f);
+    addPoint({0.20f, inf, 0.20f}, 0.5f);
+    addPoint({0.20f, 0.20f, nan}, 0.5f);
+    addPoint({0.30f, 0.20f, 0.25f}, 0.04f);
+    addPoint({3.00f, 3.00f, 3.00f}, 0.04f);  // valid, but out of the map
+
+    for (const std::string side : {"points", "point_covs"})
+    {
+        const auto out = runMatcher(makeMatcher("scan_side: " + side + "\n"), map, scan);
+        ASSERT_EQUAL_(out.potential_pairings, 3U);
+        ASSERT_EQUAL_(out.paired_cov2cov.size(), 2U);
+        ASSERT_EQUAL_(out.paired_cov2cov[0].local_idx, 1U);
+        ASSERT_EQUAL_(out.paired_cov2cov[1].local_idx, 5U);
+
+        if (side == "point_covs")
+        {
+            // The variance of each point, along the normal:
+            for (const auto& [i, var] : {std::make_pair(0, 0.01), std::make_pair(1, 0.04)})
+            {
+                const double expected = 1.0 / (var + SIGMA * SIGMA) + DELTA;
+                ASSERT_NEAR_(out.paired_cov2cov[i].cov_inv(2, 2), expected, 1e-3 * expected);
+            }
+        }
+    }
+    std::cout << "test_invalid_points_are_not_counted: OK\n";
+}
+
+// An empty map of cells is not an error, and its missing pairings are not
+// counted as failed ones.
+void test_empty_map_is_skipped()
+{
+    auto map  = std::make_shared<TestCellMap>();
+    auto scan = mrpt::maps::CSimplePointsMap::Create();
+    scan->insertPointFast(0.25f, 0.25f, 0.25f);
+
+    const auto out = runMatcher(makeMatcher(), map, scan);
+    ASSERT_(out.empty());
+    ASSERT_EQUAL_(out.potential_pairings, 0U);
+
+    // A scan layer that does not match the settings is an error all the same:
+    bool thrown = false;
+    try
+    {
+        runMatcher(makeMatcher("scan_side: point_covs\n"), map, scan);
+    }
+    catch (const std::exception&)
+    {
+        thrown = true;
+    }
+    ASSERT_(thrown);
+    std::cout << "test_empty_map_is_skipped: OK\n";
 }
 
 // A map without the interface, or a missing layer, must stop the run.
@@ -503,7 +784,12 @@ int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv)
         test_points_residuals();
         test_neighbor_fallback();
         test_weights_and_gates();
+        test_thin_cells();
+        test_thin_cells_pair_count();
+        test_gaussian_weight();
         test_wrong_layers_throw();
+        test_invalid_points_are_not_counted();
+        test_empty_map_is_skipped();
         test_paired_ratio_ignores_immature_cells();
         test_point_covs_scan_side();
         test_solve_three_planes();
